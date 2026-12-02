@@ -1,5 +1,6 @@
 import { corsHeaders } from '../_shared/cors.ts';
 import { getRequestingProfile, supabaseAdmin } from '../_shared/clients.ts';
+import { decidirVinculoTecnico } from '../_shared/acessoTecnico.js';
 
 type Profile = {
   id: string;
@@ -70,27 +71,20 @@ Deno.serve(async (req) => {
         .eq('email', email)
         .maybeSingle();
       if (emailError) throw emailError;
-
-      if (emailProfile) {
-        const isOrphanSignup = emailProfile.tipo_usuario === 'admin_empresa'
-          && !emailProfile.empresa_id
-          && !emailProfile.tecnico_id
-          && !emailProfile.cliente_id;
-        const isCompatibleTechnician = emailProfile.tipo_usuario === 'tecnico'
-          && (!emailProfile.empresa_id || emailProfile.empresa_id === tecnico.empresa_id)
-          && (!emailProfile.tecnico_id || emailProfile.tecnico_id === tecnico.id);
-
-        if (!isOrphanSignup && !isCompatibleTechnician) {
-          return json({
-            error: 'Este e-mail já pertence a outra conta. Use outro e-mail para o técnico ou contate o suporte.',
-          }, 409);
-        }
-        accessProfile = emailProfile as Profile;
-      }
+      accessProfile = emailProfile as Profile | null;
     }
 
+    // Perfil achado pelo tecnico_id pulava a checagem e gravava
+    // tipo_usuario = 'tecnico' em cima do dono. A policy de chamado então
+    // escondia o histórico da empresa.
+    const vinculo = decidirVinculoTecnico(accessProfile, tecnico);
+    if (vinculo.acao === 'recusar') {
+      return json({ error: vinculo.motivo }, 409);
+    }
+    const manterAdmin = vinculo.acao === 'manter_admin';
+
     const appMetadata = {
-      tipo_usuario: 'tecnico',
+      tipo_usuario: manterAdmin ? 'admin_empresa' : 'tecnico',
       empresa_id: tecnico.empresa_id,
       tecnico_id: tecnico.id,
     };
@@ -125,7 +119,7 @@ Deno.serve(async (req) => {
       .from('profiles')
       .update({
         empresa_id: tecnico.empresa_id,
-        tipo_usuario: 'tecnico',
+        tipo_usuario: manterAdmin ? 'admin_empresa' : 'tecnico',
         tecnico_id: tecnico.id,
         cliente_id: null,
         full_name: tecnico.nome,
