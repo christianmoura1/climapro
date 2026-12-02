@@ -22,7 +22,8 @@ import { toast } from "@/components/ui/use-toast";
 
 import { EmptyState } from "@/components/ui/empty-state";
 import { ErrorState, FilterEmptyState, InlineLoading, PageHeader, PageShell } from "@/components/ui/page-shell";
-import { chamadosDoMes, mensagemDeLimite } from "@/lib/limitesPlano";
+import { chamadosDoMes } from "@/lib/limitesPlano";
+import { mensagemDeFalhaChamado, montarEventoDeChamado, prepararChamado } from "@/lib/chamadoPayload";
 import { useEmpresa } from "@/hooks/useEmpresa";
 import { notificarPorEmail } from "@/lib/notificacoes";
 export default function ChamadosPage() {
@@ -179,69 +180,90 @@ export default function ChamadosPage() {
 
   const createMutation = useMutation({
     mutationFn: async ({ chamadoData, criarEvento }) => {
-      // 1. Criar o chamado
       const chamado = await base44.entities.Chamado.create(chamadoData);
-      
-      // 2. Se deve criar evento e tem data de agendamento
+
+      // A agenda é outro insert, sem transação com o chamado. Se ela falha
+      // (RLS, cliente nulo, data) e isso sobe daqui, a tela diz que o chamado
+      // não nasceu — e ele já está no banco. Quem tenta de novo duplica.
+      let avisoAgenda = null;
+      let agendaCriada = false;
       if (criarEvento && chamadoData.data_agendamento) {
         const cliente = clientes.find(c => c.id === chamadoData.cliente_id);
         const tecnico = tecnicos.find(t => t.id === chamadoData.tecnico_id);
-        
-        // Criar evento na agenda
-        const dataInicio = new Date(chamadoData.data_agendamento);
-        const dataFim = new Date(dataInicio.getTime() + 2 * 60 * 60 * 1000); // +2 horas
-        
-        await base44.entities.AgendaEvento.create({
-          empresa_id: user.empresa_id,
-          chamado_id: chamado.id,
-          cliente_id: chamadoData.cliente_id,
-          tecnico_id: chamadoData.tecnico_id,
-          titulo: `🔧 ${chamadoData.titulo}`,
+        const evento = montarEventoDeChamado({
+          chamadoId: chamado.id,
+          empresaId: user.empresa_id,
+          clienteId: chamadoData.cliente_id,
+          tecnicoId: chamadoData.tecnico_id,
+          titulo: chamadoData.titulo,
           descricao: chamadoData.descricao,
-          tipo: 'chamado',
-          origem: 'automatico',
-          data_inicio: dataInicio.toISOString(),
-          data_fim: dataFim.toISOString(),
-          endereco: chamadoData.local || cliente?.endereco,
-          status: 'confirmado',
-          cor: '#ef4444',
-          notificacao_enviada: false
+          local: chamadoData.local,
+          enderecoCliente: cliente?.endereco,
+          dataAgendamento: chamadoData.data_agendamento,
         });
-        
-        // Enviar notificação para o técnico
-        if (tecnico?.email) {
-          await notificarPorEmail({
-            to: tecnico.email,
-            subject: "🔧 Novo Chamado Agendado - ClimaPro",
-            body: `Olá ${tecnico.nome},
+
+        if (evento.erro) {
+          avisoAgenda = evento.erro;
+        } else {
+          try {
+            await base44.entities.AgendaEvento.create(evento.payload);
+            agendaCriada = true;
+            if (tecnico?.email) {
+              const dataInicio = new Date(evento.payload.data_inicio);
+              await notificarPorEmail({
+                to: tecnico.email,
+                subject: "🔧 Novo Chamado Agendado - ClimaPro",
+                body: `Olá ${tecnico.nome},
 
 Um novo chamado foi agendado para você:
 
 📋 ${chamadoData.titulo}
 📅 Data: ${format(dataInicio, "dd/MM/yyyy 'às' HH:mm", { locale: ptBR })}
-📍 Local: ${chamadoData.local || cliente?.endereco}
-👤 Cliente: ${cliente?.nome}
+📍 Local: ${chamadoData.local || cliente?.endereco || "não informado"}
+👤 Cliente: ${cliente?.nome || "não informado"}
 
 O evento já foi adicionado automaticamente à sua agenda.
 
 Atenciosamente,
 ClimaPro`
-          });
+              });
+            }
+          } catch (erroAgenda) {
+            console.error("[Chamados] Chamado gravado, agenda não:", erroAgenda);
+            avisoAgenda = mensagemDeFalhaChamado(erroAgenda, "Não foi possível criar o evento na agenda.");
+          }
         }
       }
-      
-      return chamado;
+
+      return { chamado, avisoAgenda, agendaCriada };
     },
-    onSuccess: (chamado, variables) => { // Access 'chamado' result and 'variables' passed to mutate
-      queryClient.invalidateQueries(['chamados', user?.empresa_id]);
-      queryClient.invalidateQueries(['agenda-eventos', user?.empresa_id]); // Invalidate agenda events
+    onSuccess: ({ chamado, avisoAgenda, agendaCriada }) => {
+      queryClient.invalidateQueries({ queryKey: ['chamados', user?.empresa_id] });
+      queryClient.invalidateQueries({ queryKey: ['agenda-eventos', user?.empresa_id] });
       setShowForm(false);
-      toast({ description: "✅ Chamado criado com sucesso" + (variables.criarEvento && chamado.data_agendamento ? " e evento adicionado à agenda!" : "!"), variant: "success" });
+      if (avisoAgenda) {
+        toast({
+          description: `Chamado ${chamado.numero_chamado || ""} gravado. A agenda não recebeu o evento: ${avisoAgenda}`,
+          variant: "destructive",
+        });
+        return;
+      }
+      toast({
+        description: agendaCriada
+          ? "✅ Chamado criado com sucesso e evento adicionado à agenda!"
+          : "✅ Chamado criado com sucesso!",
+        variant: "success",
+      });
     },
     onError: (error) => {
-      console.error("[Chamados] Erro ao criar chamado:", error);
+      console.error("[Chamados] Erro ao criar chamado:", {
+        message: error?.message,
+        details: error?.details,
+        hint: error?.hint,
+        code: error?.code,
+      });
       toast({
-        description: mensagemDeLimite(error) || "Erro ao criar chamado. Tente novamente.",
+        description: mensagemDeFalhaChamado(error),
         variant: "destructive",
       });
     }
@@ -345,8 +367,13 @@ ClimaPro - Sistema de Gestão`
       toast({ description: "✅ Chamado atualizado com sucesso!", variant: "success" });
     },
     onError: (error) => {
-      console.error("[Chamados] Erro ao atualizar chamado:", error);
-      toast({ description: "Erro ao atualizar chamado. Tente novamente.", variant: "destructive" });
+      console.error("[Chamados] Erro ao atualizar chamado:", {
+        message: error?.message,
+        details: error?.details,
+        hint: error?.hint,
+        code: error?.code,
+      });
+      toast({ description: mensagemDeFalhaChamado(error, "Erro ao atualizar chamado. Tente novamente."), variant: "destructive" });
     }
   });
 
@@ -407,14 +434,33 @@ ClimaPro - Sistema de Gestão`
           return;
         }
 
+        const ehTecnico = user?.tipo_usuario === 'tecnico';
+        if (ehTecnico && !user.tecnico_id) {
+          toast({
+            description: 'Seu login de técnico não está vinculado ao cadastro. Peça para gerarem o acesso de novo. Sem esse vínculo o banco recusa o chamado.',
+            variant: 'destructive',
+          });
+          return;
+        }
+
+        const { payload, erro } = prepararChamado({
+          ...data,
+          empresa_id: user.empresa_id,
+          // A policy de insert exige tecnico_id = o técnico da sessão. O
+          // seletor deixa escolher outro e o banco recusa a linha inteira.
+          tecnico_id: ehTecnico ? user.tecnico_id : data.tecnico_id,
+          data_abertura: new Date().toISOString(),
+          numero_chamado: `CH${Date.now()}`
+        }, { exigirCliente: true, exigirEmpresa: true });
+
+        if (erro) {
+          toast({ description: erro, variant: "destructive" });
+          return;
+        }
+
         createMutation.mutate({
-          chamadoData: {
-            ...data,
-            empresa_id: user.empresa_id,
-            data_abertura: new Date().toISOString(),
-            numero_chamado: `CH${Date.now()}`
-          },
-          criarEvento // Pass the flag to the mutation
+          chamadoData: payload,
+          criarEvento
         });
       }
     } catch (error) {

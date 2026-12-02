@@ -292,6 +292,11 @@ export default function ChamadoForm({ chamado, clientes, tecnicos, onSubmit, onC
   const handleSubmit = (e) => {
     e.preventDefault();
     
+    if (!currentChamado.cliente_id) {
+      toast({ description: 'Selecione o cliente. Sem ele o chamado não é gravado.', variant: "destructive" });
+      return;
+    }
+
     if (!currentChamado.local && clienteSelecionado && !clienteSelecionado.endereco) {
       toast({ description: 'Este cliente não possui endereço cadastrado. Por favor, cadastre a localização do cliente antes de criar o chamado.', variant: "default" });
       return;
@@ -301,7 +306,11 @@ export default function ChamadoForm({ chamado, clientes, tecnicos, onSubmit, onC
     if (ehChamadoFinalizado && clienteSelecionado && emailCliente && emailCliente !== clienteSelecionado.email) {
       base44.entities.Cliente.update(clienteSelecionado.id, { email: emailCliente }).catch(() => {});
     }
-    onSubmit({ ...currentChamado, ...vinculoDeEquipamentos(equipamentosSelecionados) }, criarEvento);
+    onSubmit({
+      ...currentChamado,
+      ...vinculoDeEquipamentos(equipamentosSelecionados),
+      tecnico_id: tecnicoFixo?.id || currentChamado.tecnico_id,
+    }, criarEvento);
   };
 
   const handleAbrirGPS = () => {

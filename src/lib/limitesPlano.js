@@ -15,10 +15,18 @@ export function chamadosDoMes(chamados = [], referencia = new Date()) {
   }).length;
 }
 
+// PostgREST às vezes põe o texto da exceção em `details` ou `hint`, não em
+// `message`. Olhar só `message` fazia o teto cair no toast genérico.
+export function textoDoErro(erro) {
+  if (!erro) return '';
+  if (typeof erro === 'string') return erro;
+  return [erro.message, erro.details, erro.hint].filter(Boolean).join('\n');
+}
+
 // O gatilho levanta a exceção com um prefixo próprio para dar para reconhecer
 // aqui sem depender do texto todo.
 export function mensagemDeLimite(erro) {
-  const texto = String(erro?.message || '');
+  const texto = textoDoErro(erro);
   if (texto.includes('LIMITE_CHAMADOS')) {
     return 'Você atingiu o limite de chamados do mês no plano Free. O plano Basic, a partir de R$ 39,90/mês no anual, tira esse teto.';
   }
